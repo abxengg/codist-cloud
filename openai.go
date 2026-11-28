@@ -1,0 +1,161 @@
+package cloud
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/abxengg/codist-model"
+)
+
+// noSchema remembers the services that refused a JSON schema in response_format, so later calls ask for plain JSON
+// at once instead of being refused each time.
+var noSchema sync.Map
+
+// send makes one request to the service, with the key, and tries again while the service is busy.
+func (m *Model) send(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	for n := 1; ; n++ {
+		req, err := http.NewRequestWithContext(ctx, method, m.Service.URL+path, bytes.NewReader(body))
+		if err != nil {
+			return 0, nil, err
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if m.key.Set() {
+			req.Header.Set("Authorization", "Bearer "+m.key.v)
+		}
+		resp, err := m.http.Do(req)
+		if err != nil {
+			return 0, nil, fmt.Errorf("%s: %w", m.Service.Name, err)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if !busy(resp.StatusCode) || n >= m.Tries {
+			return resp.StatusCode, raw, nil
+		}
+		d, ok := wait(resp.Header, n)
+		if !ok {
+			return resp.StatusCode, raw, nil
+		}
+		logger().Info("cloud service busy; waiting", "service", m.Service.Name, "status", resp.StatusCode, "wait", d, "try", n+1)
+		if err := sleep(ctx, d); err != nil {
+			return 0, nil, err
+		}
+	}
+}
+
+// refused is the error for a reply that is not a 200, in the service's own words, with the key taken out.
+func (m *Model) refused(code int, raw []byte) error {
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	msg := strings.TrimSpace(string(raw))
+	if json.Unmarshal(raw, &e) == nil && e.Error.Message != "" {
+		msg = e.Error.Message
+	} else if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	switch code {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%s refused the key (%d): %s", m.Service.Name, code, m.key.hide(msg))
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("%s says too many requests, still after %d tries: %s", m.Service.Name, m.Tries, m.key.hide(msg))
+	}
+	return fmt.Errorf("%s said %d: %s", m.Service.Name, code, m.key.hide(msg))
+}
+
+// statusOpenAI asks the service for its models: it answers only with a key it takes.
+func (m *Model) statusOpenAI(ctx context.Context) (bool, string) {
+	code, raw, err := m.send(ctx, http.MethodGet, "/models", nil)
+	if err != nil {
+		return false, "could not reach " + m.Service.Name + ": " + m.key.hide(err.Error())
+	}
+	if code != http.StatusOK {
+		return false, m.refused(code, raw).Error()
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return false, m.Service.Name + " answered /models with something that is not a model list"
+	}
+	var names []string
+	for _, d := range list.Data {
+		id := strings.TrimPrefix(d.ID, "models/") // Gemini names its models models/…
+		if id == m.Name || d.ID == m.Name {
+			return true, "ready"
+		}
+		names = append(names, id)
+	}
+	if len(names) == 0 { // some gateways list nothing; the first call will say whether the model is there
+		return true, "ready (the service lists no models, so " + m.Name + " is not checked)"
+	}
+	return false, fmt.Sprintf("%s has no model %s; it has, among others: %s", m.Service.Name, m.Name, strings.Join(names[:min(8, len(names))], ", "))
+}
+
+// chatOpenAI is one call to /chat/completions. No temperature or token limit is sent: several services' newer
+// models refuse anything but their own, and the schema already bounds the reply.
+func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any) (string, model.Usage, error) {
+	req := map[string]any{
+		"model":    m.Name,
+		"messages": []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}},
+	}
+	_, plain := noSchema.Load(m.Service.URL)
+	if schema != nil && !plain {
+		req["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "answer", "schema": schema}}
+	} else {
+		req["response_format"] = map[string]any{"type": "json_object"}
+	}
+	body, _ := json.Marshal(req)
+	code, raw, err := m.send(ctx, http.MethodPost, "/chat/completions", body)
+	if err != nil {
+		return "", model.Usage{}, err
+	}
+	if code == http.StatusBadRequest && schema != nil && !plain && strings.Contains(strings.ToLower(string(raw)), "response_format") {
+		// The service or this model does not take a JSON schema: ask for plain JSON. The prompt still names the fields.
+		logger().Info("cloud service refused the JSON schema; asking for plain JSON", "service", m.Service.Name, "model", m.Name)
+		noSchema.Store(m.Service.URL, true)
+		return m.chatOpenAI(ctx, system, user, schema)
+	}
+	if code != http.StatusOK {
+		return "", model.Usage{}, m.refused(code, raw)
+	}
+	var reply struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+				Refusal string `json:"refusal"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return "", model.Usage{}, fmt.Errorf("%s reply unreadable: %w", m.Service.Name, err)
+	}
+	u := model.Usage{PromptTokens: reply.Usage.Prompt, ReplyTokens: reply.Usage.Completion}
+	if len(reply.Choices) == 0 {
+		return "", u, fmt.Errorf("%s sent no reply", m.Service.Name)
+	}
+	c := reply.Choices[0]
+	switch {
+	case c.Message.Refusal != "":
+		return "", u, fmt.Errorf("%s declined to answer: %s", m.Service.Name, c.Message.Refusal)
+	case c.FinishReason == "length":
+		return "", u, fmt.Errorf("%s cut the reply off at its length limit", m.Service.Name)
+	}
+	return c.Message.Content, u, nil
+}
