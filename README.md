@@ -54,14 +54,18 @@ Part of step 3 ([#3](https://github.com/abxengg/codist-cloud/issues/3)); the scr
   prompt tokens, $20 a million reply tokens, $0.20 for a prompt token read from the cache). A call a server-side
   fallback answered is priced by the model that answered. Other services change their prices too often to keep
   here: give one with `CODIST_CLOUD_PRICE="in,out"` or `"in,out,cache-read"`, in dollars per million tokens.
-- **Spending** is counted day by day in one file for the person (`cloud-spend.json` in the configuration folder),
-  so every repository adds to the same total: calls, tokens, dollars and the model that answered. Failed calls are
-  counted too, since their tokens are billed. `Spend.Day` and `Spend.Month` read it.
+- **Spending** is counted in one folder for the person (`cloud-spend` in the configuration folder), so every
+  repository and every Codist process adds to the same total. Each month is one file (`2026-11.jsonl`) with one line
+  a call: the time, the model that answered, the tokens and the dollars. A call is added with a single append, never
+  by reading the file and writing it back, so calls from several processes at once are all counted. Failed calls are
+  counted too, since their tokens are billed. `Spend.Day` and `Spend.Month` add it up; months more than 13 months old
+  are dropped.
 - **The daily limit** is $5 unless `CODIST_CLOUD_DAILY_LIMIT` says otherwise (dollars, or `none`). Once the day
   reaches it, calls fail with `ErrDailyLimit` until midnight, local time, so Codist can go back to the local model.
-  A call that starts under the limit is finished, so a day can end one call over it. A model with no known price
-  cannot keep a limit, so `Limit` refuses it until a price or `none` is given. A spending file that cannot be read
-  stops cloud calls rather than starting again from nothing.
+  A call that starts under the limit is finished, so a day can end over it by the calls that were running. A model
+  with no known price cannot keep a limit, so `Limit` refuses it until a price or `none` is given. A spending file
+  that cannot be read stops cloud calls rather than starting again from nothing; one broken line (a write cut short
+  by a crash) loses only that call.
 
 `cloud.Model` fits codist-model's `Remote`: set it on a `model.Client` and every review, second look and fix call
 goes to the cloud model, seen by the activity screen like any other call.
@@ -72,8 +76,8 @@ m, err := cloud.New(s, "") // the default model, with the key FindKey finds
 client := model.New(cfg.ModelURL, m.Name, cfg.ModelCtx)
 client.Remote = m
 
-spend, err := cloud.NewSpend(cloud.DefaultSpendPath()) // the limit from CODIST_CLOUD_DAILY_LIMIT, else $5
-err = m.Limit(spend)                                   // calls fail with cloud.ErrDailyLimit past it
+spend, err := cloud.NewSpend(cloud.DefaultSpendDir()) // the limit from CODIST_CLOUD_DAILY_LIMIT, else $5
+err = m.Limit(spend)                                  // calls fail with cloud.ErrDailyLimit past it
 ```
 
 ## Licence

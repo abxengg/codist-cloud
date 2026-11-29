@@ -7,8 +7,10 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,7 +86,7 @@ func limited(t *testing.T, limit float64, to string) (*Model, *Spend, *atomic.In
 		n.Add(1)
 		writeStream(w, to, "end_turn", "{}")
 	})
-	s := &Spend{Path: filepath.Join(t.TempDir(), "codist", "cloud-spend.json"), Limit: limit}
+	s := &Spend{Dir: filepath.Join(t.TempDir(), "codist", "cloud-spend"), Limit: limit}
 	if err := m.Limit(s); err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +121,7 @@ func TestDailyLimitStopsCalls(t *testing.T) {
 		t.Errorf("month %+v", mo)
 	}
 	// Another process reading the same file sees the same spending.
-	other := &Spend{Path: s.Path}
+	other := &Spend{Dir: s.Dir}
 	if d, err := other.Day(day); err != nil || d.Calls != 2 {
 		t.Errorf("read again: %+v %v", d, err)
 	}
@@ -141,7 +143,7 @@ func TestFailedCallsAreCounted(t *testing.T) {
 	m := fake(t, "claude-opus-5-5", ProtocolAnthropic, func(w http.ResponseWriter, r *http.Request) {
 		streamReply(w, "refusal", "")
 	})
-	s := &Spend{Path: filepath.Join(t.TempDir(), "spend.json"), Limit: 1}
+	s := &Spend{Dir: t.TempDir(), Limit: 1}
 	m.Limit(s)
 	if _, _, err := m.Chat(context.Background(), "s", "u", nil); err == nil {
 		t.Fatal("refusal not an error")
@@ -157,12 +159,12 @@ func TestLimitNeedsAPrice(t *testing.T) {
 		n.Add(1)
 		io.WriteString(w, `{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":100}}`)
 	})
-	s := &Spend{Path: filepath.Join(t.TempDir(), "spend.json"), Limit: 5}
+	s := &Spend{Dir: t.TempDir(), Limit: 5}
 	if err := m.Limit(s); err == nil || !strings.Contains(err.Error(), "CODIST_CLOUD_PRICE") || !strings.Contains(err.Error(), "CODIST_CLOUD_DAILY_LIMIT=none") {
 		t.Fatalf("unknown price: %v", err)
 	}
 	// With no limit, calls are counted without a price.
-	if err := m.Limit(&Spend{Path: s.Path}); err != nil {
+	if err := m.Limit(&Spend{Dir: s.Dir}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := m.Chat(context.Background(), "s", "u", nil); err != nil {
@@ -188,12 +190,104 @@ func TestLimitNeedsAPrice(t *testing.T) {
 	}
 }
 
-func TestBrokenSpendingFileStopsCalls(t *testing.T) {
+func TestUnreadableSpendingStopsCalls(t *testing.T) {
 	m, s, n := limited(t, 5, "")
-	os.MkdirAll(filepath.Dir(s.Path), 0o700)
-	os.WriteFile(s.Path, []byte("{not json"), 0o600)
+	// The folder is a file, so the month's spending cannot be read.
+	os.MkdirAll(filepath.Dir(s.Dir), 0o700)
+	os.WriteFile(s.Dir, []byte("x"), 0o600)
 	_, _, err := m.Chat(context.Background(), "s", "u", nil)
-	if err == nil || !strings.Contains(err.Error(), "fix or delete that file") || n.Load() != 0 {
+	if err == nil || !strings.Contains(err.Error(), "fix or delete it") || n.Load() != 0 {
 		t.Fatalf("%v, service called %d times", err, n.Load())
+	}
+}
+
+func TestBrokenLineLosesOneCall(t *testing.T) {
+	s := &Spend{Dir: t.TempDir()}
+	day := time.Date(2026, 11, 29, 12, 0, 0, 0, time.Local)
+	s.now = func() time.Time { return day }
+	if err := s.add("claude-opus-5-5", Tokens{In: 10, Out: 5}, 0.5); err != nil {
+		t.Fatal(err)
+	}
+	// A write cut short by a crash, then a line that is not JSON at all.
+	f, _ := os.OpenFile(s.monthFile(day), os.O_WRONLY|os.O_APPEND, 0)
+	f.WriteString(`{"at":"2026-11-29T12:00:00Z","model":"claude-opus-5-5","in":10,"out":5,"doll` + "\nnot json\n\n")
+	f.Close()
+	if err := s.add("claude-sonnet-5-5", Tokens{In: 10, CacheRead: 3, Out: 5}, 0.25); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Day(day)
+	if err != nil || d.Calls != 2 || !near(d.Dollars, 0.75) || d.PromptTokens != 23 || d.Models["claude-sonnet-5-5"] != 1 {
+		t.Errorf("%+v %v", d, err)
+	}
+	// Another day of the same month is in the month, not in the day.
+	s.now = func() time.Time { return day.AddDate(0, 0, -1) }
+	s.add("claude-opus-5-5", Tokens{In: 1}, 1)
+	if d, _ := s.Day(day); d.Calls != 2 {
+		t.Errorf("day %+v", d)
+	}
+	if mo, _ := s.Month(day); mo.Calls != 3 || !near(mo.Dollars, 1.75) {
+		t.Errorf("month %+v", mo)
+	}
+}
+
+func TestOldMonthsDropped(t *testing.T) {
+	s := &Spend{Dir: t.TempDir()}
+	for _, name := range []string{"2025-09.jsonl", "2025-10.jsonl", "2026-10.jsonl", "notes.txt"} {
+		os.WriteFile(filepath.Join(s.Dir, name), []byte("\n"), 0o600)
+	}
+	s.now = func() time.Time { return time.Date(2026, 11, 29, 12, 0, 0, 0, time.Local) }
+	s.add("m", Tokens{In: 1}, 0) // the first call of 2026-11
+	var names []string
+	entries, _ := os.ReadDir(s.Dir)
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if got := strings.Join(names, " "); got != "2025-10.jsonl 2026-10.jsonl 2026-11.jsonl notes.txt" {
+		t.Errorf("left %s", got)
+	}
+}
+
+// TestSpendingFromManyProcesses is several Codist processes and repositories spending at once: every call is counted.
+func TestSpendingFromManyProcesses(t *testing.T) {
+	const each = 50
+	if dir := os.Getenv("CODIST_TEST_SPEND_DIR"); dir != "" {
+		s := &Spend{Dir: dir}
+		for range each {
+			if err := s.add("child", Tokens{In: 1, Out: 1}, 0.01); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	dir := t.TempDir()
+	var cmds []*exec.Cmd
+	for range 4 {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSpendingFromManyProcesses$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "CODIST_TEST_SPEND_DIR="+dir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		cmds = append(cmds, cmd)
+	}
+	// Meanwhile two repositories in this process, each with its own Spend on the same folder.
+	var wg sync.WaitGroup
+	for _, s := range []*Spend{{Dir: dir}, {Dir: dir}} {
+		for range each {
+			wg.Go(func() {
+				if err := s.add("parent", Tokens{In: 1, Out: 1}, 0.01); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	for _, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := (&Spend{Dir: dir}).Day(time.Now())
+	if err != nil || d.Calls != 6*each || d.Models["child"] != 4*each || d.Models["parent"] != 2*each || !near(d.Dollars, 6*each*0.01) {
+		t.Errorf("%d of %d calls counted: %+v %v", d.Calls, 6*each, d, err)
 	}
 }

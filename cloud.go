@@ -134,7 +134,7 @@ func (m *Model) Chat(ctx context.Context, system, user string, schema any) (stri
 	dollars, priced := m.cost(c.served, c.tokens)
 	if m.spend != nil && c.tokens != (Tokens{}) {
 		if serr := m.spend.add(c.served, c.tokens, dollars); serr != nil {
-			logger().Warn("cloud spending not saved", "path", m.spend.Path, "err", serr)
+			logger().Warn("cloud spending not saved", "dir", m.spend.Dir, "err", serr)
 		}
 	}
 	if err != nil {
