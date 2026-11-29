@@ -25,10 +25,22 @@ type Model struct {
 	// Tries is how many times a call is sent when the service is busy (429) or failing (5xx).
 	Tries int
 
-	key  *Key // a pointer, so printing a Model with %+v shows an address, not the key
-	from string
-	http *http.Client
-	ant  *anthropic.Client
+	key    *Key // a pointer, so printing a Model with %+v shows an address, not the key
+	from   string
+	http   *http.Client
+	ant    *anthropic.Client
+	price  Price
+	priced bool
+	spend  *Spend
+}
+
+// call is what one call to a service gave: the reply, its tokens as Codist counts them and as they are billed, and
+// the model that answered, which a server-side fallback can change.
+type call struct {
+	reply  string
+	usage  model.Usage
+	tokens Tokens
+	served string
 }
 
 // New makes a model at a service, with the key FindKey finds. A known service with no key is an error that says how
@@ -52,10 +64,36 @@ func New(s Service, name string) (*Model, error) {
 	if effort == "" {
 		effort = "high"
 	}
+	price, priced, err := priceFor(name)
+	if err != nil {
+		return nil, err
+	}
 	m := &Model{Service: s, Name: name, Effort: effort, Tries: 4, key: &k, from: from,
-		http: &http.Client{Timeout: 10 * time.Minute}}
+		http: &http.Client{Timeout: 10 * time.Minute}, price: price, priced: priced}
 	logger().Info("cloud model", "service", s.Name, "model", name, "key_from", from)
 	return m, nil
+}
+
+// Limit counts what this model's calls cost in s, and refuses calls with ErrDailyLimit once the day's spending reaches
+// s.Limit. A model whose price is not known cannot keep a limit, so that is an error that says how to give the price.
+func (m *Model) Limit(s *Spend) error {
+	if s.Limit > 0 && !m.priced {
+		return fmt.Errorf("the price of %s at %s is not known, so the daily limit of $%.2f cannot be kept: set CODIST_CLOUD_PRICE to \"in,out\" in dollars per million tokens, from the service's price page, or CODIST_CLOUD_DAILY_LIMIT=none",
+			m.Name, m.Service.Name, s.Limit)
+	}
+	m.spend = s
+	return nil
+}
+
+// cost is what tokens cost on this model, or on served when a server-side fallback answered and its price is known.
+// ok is false when no price is known.
+func (m *Model) cost(served string, t Tokens) (float64, bool) {
+	if served != "" && served != m.Name && os.Getenv("CODIST_CLOUD_PRICE") == "" {
+		if p, ok := Prices[served]; ok {
+			return p.Cost(t), true
+		}
+	}
+	return m.price.Cost(t), m.priced
 }
 
 // KeyFrom says where the key came from (CODIST_MODEL_KEY, OPENAI_API_KEY, the system keychain), or "" for none.
@@ -74,26 +112,46 @@ func (m *Model) Status(ctx context.Context) (bool, string) {
 // Chat sends a system and user message and returns the reply, which is JSON text: following schema when one is
 // given. It waits and tries again when the service is busy.
 func (m *Model) Chat(ctx context.Context, system, user string, schema any) (string, model.Usage, error) {
+	if m.spend != nil {
+		if err := m.spend.check(); err != nil {
+			return "", model.Usage{}, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	start := time.Now()
-	var reply string
-	var u model.Usage
+	var c call
 	var err error
 	if m.Service.Protocol == ProtocolAnthropic {
-		reply, u, err = m.chatAnthropic(ctx, system, user, schema)
+		c, err = m.chatAnthropic(ctx, system, user, schema)
 	} else {
-		reply, u, err = m.chatOpenAI(ctx, system, user, schema)
+		c, err = m.chatOpenAI(ctx, system, user, schema)
 	}
-	u.Took = time.Since(start)
+	c.usage.Took = time.Since(start)
+	if c.served == "" {
+		c.served = m.Name
+	}
+	dollars, priced := m.cost(c.served, c.tokens)
+	if m.spend != nil && c.tokens != (Tokens{}) {
+		if serr := m.spend.add(c.served, c.tokens, dollars); serr != nil {
+			logger().Warn("cloud spending not saved", "path", m.spend.Path, "err", serr)
+		}
+	}
 	if err != nil {
 		err = fmt.Errorf("%s", m.key.hide(err.Error()))
-		logger().Warn("cloud call failed", "service", m.Service.Name, "model", m.Name, "took", u.Took.Round(time.Millisecond), "err", err)
-		return "", u, err
+		logger().Warn("cloud call failed", "service", m.Service.Name, "model", m.Name, "took", c.usage.Took.Round(time.Millisecond), "err", err)
+		return "", c.usage, err
 	}
-	logger().Debug("cloud call", "service", m.Service.Name, "model", m.Name, "prompt_tokens", u.PromptTokens,
-		"reply_tokens", u.ReplyTokens, "took", u.Took.Round(time.Millisecond))
-	return unfence(reply), u, nil
+	attrs := []any{"service", m.Service.Name, "model", c.served, "prompt_tokens", c.usage.PromptTokens, "cached_tokens", c.tokens.CacheRead,
+		"reply_tokens", c.usage.ReplyTokens, "took", c.usage.Took.Round(time.Millisecond)}
+	if priced {
+		attrs = append(attrs, "dollars", fmt.Sprintf("%.4f", dollars))
+	}
+	if c.served != m.Name {
+		logger().Info("cloud call answered by another model", "asked", m.Name, "answered", c.served)
+	}
+	logger().Debug("cloud call", attrs...)
+	return unfence(c.reply), c.usage, nil
 }
 
 // unfence takes the reply out of a code fence, which some models add even when asked for JSON.

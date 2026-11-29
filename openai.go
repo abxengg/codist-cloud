@@ -105,7 +105,7 @@ func (m *Model) statusOpenAI(ctx context.Context) (bool, string) {
 
 // chatOpenAI is one call to /chat/completions. No temperature or token limit is sent: several services' newer
 // models refuse anything but their own, and the schema already bounds the reply.
-func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any) (string, model.Usage, error) {
+func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any) (call, error) {
 	req := map[string]any{
 		"model":    m.Name,
 		"messages": []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}},
@@ -119,7 +119,7 @@ func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any)
 	body, _ := json.Marshal(req)
 	code, raw, err := m.send(ctx, http.MethodPost, "/chat/completions", body)
 	if err != nil {
-		return "", model.Usage{}, err
+		return call{}, err
 	}
 	if code == http.StatusBadRequest && schema != nil && !plain && strings.Contains(strings.ToLower(string(raw)), "response_format") {
 		// The service or this model does not take a JSON schema: ask for plain JSON. The prompt still names the fields.
@@ -128,7 +128,7 @@ func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any)
 		return m.chatOpenAI(ctx, system, user, schema)
 	}
 	if code != http.StatusOK {
-		return "", model.Usage{}, m.refused(code, raw)
+		return call{}, m.refused(code, raw)
 	}
 	var reply struct {
 		Choices []struct {
@@ -144,18 +144,21 @@ func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any)
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &reply); err != nil {
-		return "", model.Usage{}, fmt.Errorf("%s reply unreadable: %w", m.Service.Name, err)
+		return call{}, fmt.Errorf("%s reply unreadable: %w", m.Service.Name, err)
 	}
-	u := model.Usage{PromptTokens: reply.Usage.Prompt, ReplyTokens: reply.Usage.Completion}
+	// Every prompt token is priced as new: services report cached ones in different ways, and this can only overstate.
+	c := call{served: m.Name, tokens: Tokens{In: int64(reply.Usage.Prompt), Out: int64(reply.Usage.Completion)},
+		usage: model.Usage{PromptTokens: reply.Usage.Prompt, ReplyTokens: reply.Usage.Completion}}
 	if len(reply.Choices) == 0 {
-		return "", u, fmt.Errorf("%s sent no reply", m.Service.Name)
+		return c, fmt.Errorf("%s sent no reply", m.Service.Name)
 	}
-	c := reply.Choices[0]
+	first := reply.Choices[0]
 	switch {
-	case c.Message.Refusal != "":
-		return "", u, fmt.Errorf("%s declined to answer: %s", m.Service.Name, c.Message.Refusal)
-	case c.FinishReason == "length":
-		return "", u, fmt.Errorf("%s cut the reply off at its length limit", m.Service.Name)
+	case first.Message.Refusal != "":
+		return c, fmt.Errorf("%s declined to answer: %s", m.Service.Name, first.Message.Refusal)
+	case first.FinishReason == "length":
+		return c, fmt.Errorf("%s cut the reply off at its length limit", m.Service.Name)
 	}
-	return c.Message.Content, u, nil
+	c.reply = first.Message.Content
+	return c, nil
 }

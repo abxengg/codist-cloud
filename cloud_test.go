@@ -42,6 +42,8 @@ func isolate(t *testing.T) {
 	t.Setenv("CODIST_CLOUD_EFFORT", "")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("CODIST_CLOUD_PRICE", "")
+	t.Setenv("CODIST_CLOUD_DAILY_LIMIT", "")
 	old := keychain
 	keychain = func(string) string { return "" }
 	t.Cleanup(func() { keychain = old })
@@ -257,12 +259,37 @@ func TestOpenAIStatus(t *testing.T) {
 	}
 }
 
-// anthropicReply is a Messages API reply with the given stop reason and text.
-func anthropicReply(stop, text string) string {
-	t, _ := json.Marshal(text)
-	return `{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"` + stop + `",
-		"content":[{"type":"thinking","thinking":"","signature":"x"},{"type":"text","text":` + string(t) + `}],
-		"usage":{"input_tokens":900,"cache_read_input_tokens":100,"output_tokens":250}}`
+// streamReply streams a Messages API reply as Anthropic does: a thinking block, the text in two pieces, the stop
+// reason, and usage of 900 new prompt tokens, 100 read from the cache and 250 reply tokens.
+func streamReply(w http.ResponseWriter, stop, text string) { writeStream(w, "", stop, text) }
+
+// writeStream is streamReply with a server-side fallback to the model to, when to is set.
+func writeStream(w http.ResponseWriter, to, stop, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	event := func(name, data string) { fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data) }
+	event("message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5",`+
+		`"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":900,"cache_creation_input_tokens":0,"cache_read_input_tokens":100,"output_tokens":1}}}`)
+	i := 0
+	block := func(start string, deltas ...string) {
+		event("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":%s}`, i, start))
+		for _, d := range deltas {
+			event("content_block_delta", fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":%s}`, i, d))
+		}
+		event("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, i))
+		i++
+	}
+	block(`{"type":"thinking","thinking":"","signature":""}`, `{"type":"thinking_delta","thinking":"Reading the diff."}`, `{"type":"signature_delta","signature":"x"}`)
+	if to != "" {
+		block(`{"type":"fallback","from":{"model":"claude-opus-5-5"},"to":{"model":"` + to + `"},"trigger":{"type":"refusal","category":"cyber"}}`)
+	}
+	if text != "" {
+		half := len(text) / 2
+		a, _ := json.Marshal(text[:half])
+		b, _ := json.Marshal(text[half:])
+		block(`{"type":"text","text":""}`, `{"type":"text_delta","text":`+string(a)+`}`, `{"type":"text_delta","text":`+string(b)+`}`)
+	}
+	event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"`+stop+`","stop_sequence":null},"usage":{"output_tokens":250}}`)
+	event("message_stop", `{"type":"message_stop"}`)
 }
 
 func TestAnthropicChat(t *testing.T) {
@@ -274,7 +301,7 @@ func TestAnthropicChat(t *testing.T) {
 		}
 		hdr = r.Header.Clone()
 		json.NewDecoder(r.Body).Decode(&got)
-		io.WriteString(w, anthropicReply("end_turn", `{"findings":[]}`))
+		streamReply(w, "end_turn", `{"findings":[]}`)
 	})
 	reply, u, err := m.Chat(context.Background(), "sys", "diff", schema)
 	if err != nil || reply != `{"findings":[]}` || u.PromptTokens != 1000 || u.ReplyTokens != 250 {
@@ -288,8 +315,13 @@ func TestAnthropicChat(t *testing.T) {
 	f, _ := oc["format"].(map[string]any)
 	s, _ := f["schema"].(map[string]any)
 	if oc["effort"] != "high" || f["type"] != "json_schema" || s["additionalProperties"] != false || got["fallbacks"] != "default" ||
-		got["temperature"] != nil || got["thinking"] != nil {
+		got["temperature"] != nil || got["thinking"] != nil || got["stream"] != true {
 		t.Errorf("request: %v", got)
+	}
+	// The system prompt, the same for every file, is marked for the 5-minute cache.
+	sys, _ := got["system"].([]any)
+	if len(sys) != 1 || sys[0].(map[string]any)["cache_control"].(map[string]any)["type"] != "ephemeral" {
+		t.Errorf("system not cached: %v", got["system"])
 	}
 	items := s["properties"].(map[string]any)["findings"].(map[string]any)
 	title := items["items"].(map[string]any)["properties"].(map[string]any)["title"].(map[string]any)
@@ -305,7 +337,7 @@ func TestAnthropicOtherModelNoFallbacks(t *testing.T) {
 		if strings.Contains(r.Header.Get("Anthropic-Beta"), "fallback") {
 			t.Errorf("beta %q", r.Header.Get("Anthropic-Beta"))
 		}
-		io.WriteString(w, anthropicReply("end_turn", "{}"))
+		streamReply(w, "end_turn", "{}")
 	})
 	t.Setenv("CODIST_CLOUD_EFFORT", "none")
 	m.Effort = "none"
@@ -327,7 +359,7 @@ func TestAnthropicWaitsWhenBusy(t *testing.T) {
 			io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
 			return
 		}
-		io.WriteString(w, anthropicReply("end_turn", "{}"))
+		streamReply(w, "end_turn", "{}")
 	})
 	start := time.Now()
 	if _, _, err := m.Chat(context.Background(), "s", "u", nil); err != nil || n.Load() != 2 {
@@ -341,7 +373,7 @@ func TestAnthropicWaitsWhenBusy(t *testing.T) {
 func TestAnthropicRefusalAndCutOff(t *testing.T) {
 	stop := "refusal"
 	m := fake(t, "claude-opus-5-5", ProtocolAnthropic, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, anthropicReply(stop, ""))
+		streamReply(w, stop, "")
 	})
 	if _, _, err := m.Chat(context.Background(), "s", "u", nil); err == nil || !strings.Contains(err.Error(), "declined") {
 		t.Errorf("refusal: %v", err)

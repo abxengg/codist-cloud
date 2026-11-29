@@ -6,14 +6,15 @@ Gemini, OpenRouter or any service that speaks OpenAI's protocol, with your own A
 **Local stays the default.** Codist reviews with a model on your own machine. Your code goes to a cloud service only
 after you turn cloud on for that repository, and one switch turns it off again.
 
-**Status: the library is built (step 1); Codist does not use it yet (step 2).** The work is in the
+**Status: the library is built (step 1, and the cost and limit of step 3); Codist does not use it yet (step 2).** The work is in the
 [Codist Cloud milestone](https://github.com/abxengg/codist-cloud/milestone/1):
 
 1. Send an API key to cloud model services, with presets, Anthropic's own API, and the key kept out of every log.
    **Built** ([#1](https://github.com/abxengg/codist-cloud/issues/1)): tested against fake servers; not yet run
    against a real service.
 2. Choose a cloud model per repository, with consent, and the key in the system keychain.
-3. Show which model read each commit, what it cost, and a daily spending limit.
+3. Show which model read each commit, what it cost, and a daily spending limit. **Cost and limit built** in this
+   library; the screen is not.
 4. Local model first, cloud model for the second look, against cloud for everything.
 5. Measure cloud models against the local one on the labs, the 119 real bugs and the fixes.
 
@@ -40,7 +41,27 @@ after you turn cloud on for that repository, and one switch turns it off again.
 - **Claude:** effort `high` unless `CODIST_CLOUD_EFFORT` says otherwise; no temperature; thinking left to the model;
   server-side fallbacks on, so a request a safety check declines is answered by another Claude model in the same
   call. The default model is `claude-opus-5-5`.
-- **Usage:** prompt and reply tokens from each reply, for step 3.
+- **Claude replies are streamed,** so a model thinking hard about a large file is not cut off by the SDK's 10-minute
+  limit for a call that is not streamed. **The system prompt is cached:** it is the same for every file Codist
+  reviews, and read back within 5 minutes it costs a twentieth of its price on `claude-opus-5-5`.
+- **Usage:** prompt and reply tokens from each reply.
+
+## Cost and the daily limit
+
+Part of step 3 ([#3](https://github.com/abxengg/codist-cloud/issues/3)); the screen that shows it is not built yet.
+
+- **Prices:** Anthropic's published prices for its current models are built in (`claude-opus-5-5`: $4 a million
+  prompt tokens, $20 a million reply tokens, $0.20 for a prompt token read from the cache). A call a server-side
+  fallback answered is priced by the model that answered. Other services change their prices too often to keep
+  here: give one with `CODIST_CLOUD_PRICE="in,out"` or `"in,out,cache-read"`, in dollars per million tokens.
+- **Spending** is counted day by day in one file for the person (`cloud-spend.json` in the configuration folder),
+  so every repository adds to the same total: calls, tokens, dollars and the model that answered. Failed calls are
+  counted too, since their tokens are billed. `Spend.Day` and `Spend.Month` read it.
+- **The daily limit** is $5 unless `CODIST_CLOUD_DAILY_LIMIT` says otherwise (dollars, or `none`). Once the day
+  reaches it, calls fail with `ErrDailyLimit` until midnight, local time, so Codist can go back to the local model.
+  A call that starts under the limit is finished, so a day can end one call over it. A model with no known price
+  cannot keep a limit, so `Limit` refuses it until a price or `none` is given. A spending file that cannot be read
+  stops cloud calls rather than starting again from nothing.
 
 `cloud.Model` fits codist-model's `Remote`: set it on a `model.Client` and every review, second look and fix call
 goes to the cloud model, seen by the activity screen like any other call.
@@ -50,6 +71,9 @@ s, _ := cloud.Find("anthropic")
 m, err := cloud.New(s, "") // the default model, with the key FindKey finds
 client := model.New(cfg.ModelURL, m.Name, cfg.ModelCtx)
 client.Remote = m
+
+spend, err := cloud.NewSpend(cloud.DefaultSpendPath()) // the limit from CODIST_CLOUD_DAILY_LIMIT, else $5
+err = m.Limit(spend)                                   // calls fail with cloud.ErrDailyLimit past it
 ```
 
 ## Licence

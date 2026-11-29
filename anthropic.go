@@ -62,11 +62,15 @@ func (m *Model) statusAnthropic(ctx context.Context) (bool, string) {
 // chatAnthropic is one call to Anthropic's Messages API. The reply follows the schema through structured outputs.
 // No temperature is sent (current Claude models refuse it) and thinking is left to the model, with Effort saying how
 // much; the token limit leaves room for the thinking as well as the reply.
-func (m *Model) chatAnthropic(ctx context.Context, system, user string, schema any) (string, model.Usage, error) {
+//
+// The reply is streamed: the SDK gives a call that is not streamed at most 10 minutes, and a model thinking hard about
+// a large file can take longer. The system prompt, the same for every file Codist reviews, is marked for the cache:
+// read back within 5 minutes it costs a twentieth of its price on claude-opus-5-5.
+func (m *Model) chatAnthropic(ctx context.Context, system, user string, schema any) (call, error) {
 	p := anthropic.BetaMessageNewParams{
 		Model:     anthropic.Model(m.Name),
 		MaxTokens: 16000,
-		System:    []anthropic.BetaTextBlockParam{{Text: system}},
+		System:    []anthropic.BetaTextBlockParam{{Text: system, CacheControl: anthropic.NewBetaCacheControlEphemeralParam()}},
 		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(user))},
 	}
 	if m.Effort != "" && m.Effort != "none" {
@@ -79,17 +83,26 @@ func (m *Model) chatAnthropic(ctx context.Context, system, user string, schema a
 		p.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
 		p.Betas = append(p.Betas, anthropic.AnthropicBetaServerSideFallback2026_07_01)
 	}
-	msg, err := m.client().Beta.Messages.New(ctx, p)
-	if err != nil {
-		return "", model.Usage{}, m.apiError(err)
+	stream := m.client().Beta.Messages.NewStreaming(ctx, p)
+	defer stream.Close()
+	msg := anthropic.BetaMessage{}
+	for stream.Next() {
+		if err := msg.Accumulate(stream.Current()); err != nil {
+			return call{}, fmt.Errorf("anthropic reply unreadable: %w", err)
+		}
 	}
-	u := model.Usage{PromptTokens: int(msg.Usage.InputTokens + msg.Usage.CacheReadInputTokens + msg.Usage.CacheCreationInputTokens),
-		ReplyTokens: int(msg.Usage.OutputTokens)}
+	// What the call used is counted even when it failed part way: those tokens are billed too.
+	c := call{served: string(msg.Model), tokens: Tokens{In: msg.Usage.InputTokens, CacheWrite: msg.Usage.CacheCreationInputTokens,
+		CacheRead: msg.Usage.CacheReadInputTokens, Out: msg.Usage.OutputTokens}}
+	c.usage = model.Usage{PromptTokens: int(c.tokens.In + c.tokens.CacheWrite + c.tokens.CacheRead), ReplyTokens: int(c.tokens.Out)}
+	if err := stream.Err(); err != nil {
+		return c, m.apiError(err)
+	}
 	switch msg.StopReason {
 	case anthropic.BetaStopReasonRefusal:
-		return "", u, fmt.Errorf("anthropic declined to answer (%s)", orNone(string(msg.StopDetails.Category)))
+		return c, fmt.Errorf("anthropic declined to answer (%s)", orNone(string(msg.StopDetails.Category)))
 	case anthropic.BetaStopReasonMaxTokens:
-		return "", u, fmt.Errorf("anthropic cut the reply off at %d tokens", p.MaxTokens)
+		return c, fmt.Errorf("anthropic cut the reply off at %d tokens", p.MaxTokens)
 	}
 	var text strings.Builder
 	for _, b := range msg.Content {
@@ -97,7 +110,8 @@ func (m *Model) chatAnthropic(ctx context.Context, system, user string, schema a
 			text.WriteString(t.Text)
 		}
 	}
-	return text.String(), u, nil
+	c.reply = text.String()
+	return c, nil
 }
 
 func orNone(s string) string {
