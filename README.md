@@ -61,7 +61,8 @@ Part of step 3 ([#3](https://github.com/abxengg/codist-cloud/issues/3)); the scr
   counted too, since their tokens are billed. `Spend.Day` and `Spend.Month` add it up; months more than 13 months old
   are dropped.
 - **The daily limit** is $5 unless `CODIST_CLOUD_DAILY_LIMIT` says otherwise (dollars, or `none`). Once the day
-  reaches it, calls fail with `ErrDailyLimit` until midnight, local time, so Codist can go back to the local model.
+  reaches it, calls fail with `ErrDailyLimit` until midnight, local time, and `Status` says why, so Codist waits for
+  midnight instead of giving up on commits.
   A call that starts under the limit is finished, so a day can end over it by the calls that were running. A model
   with no known price cannot keep a limit, so `Limit` refuses it until a price or `none` is given. A spending file
   that cannot be read stops cloud calls rather than starting again from nothing; one broken line (a write cut short

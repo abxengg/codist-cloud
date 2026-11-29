@@ -99,8 +99,15 @@ func (m *Model) cost(served string, t Tokens) (float64, bool) {
 // KeyFrom says where the key came from (CODIST_MODEL_KEY, OPENAI_API_KEY, the system keychain), or "" for none.
 func (m *Model) KeyFrom() string { return m.from }
 
-// Status says whether the service takes the key and has the model, in words a person can act on.
+// Status says whether the service takes the key and has the model, in words a person can act on. Once the day's
+// spending reaches the limit it says that instead, so Codist waits for midnight rather than reading commits whose
+// calls would be refused.
 func (m *Model) Status(ctx context.Context) (bool, string) {
+	if m.spend != nil {
+		if err := m.spend.check(); err != nil {
+			return false, err.Error()
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if m.Service.Protocol == ProtocolAnthropic {

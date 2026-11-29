@@ -21,8 +21,8 @@ import (
 // about 45 such files; how much a review really thinks is to be measured (#5).
 const DefaultLimit = 5.0
 
-// ErrDailyLimit is the error of a call made once the day's cloud spending has reached the limit. Codist then reviews
-// with the local model until midnight, local time.
+// ErrDailyLimit is the error of a call made once the day's cloud spending has reached the limit. Model.Status says
+// so too, so Codist waits until midnight, local time, and then reads on.
 var ErrDailyLimit = errors.New("today's cloud spending reached its limit")
 
 // Day is what cloud calls cost on one day, or in one month.

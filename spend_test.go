@@ -108,6 +108,10 @@ func TestDailyLimitStopsCalls(t *testing.T) {
 	if !errors.Is(err, ErrDailyLimit) || !strings.Contains(err.Error(), "$0.02 of $0.01") || n.Load() != 2 {
 		t.Fatalf("third call: %v, service called %d times", err, n.Load())
 	}
+	// Status says so, so Codist waits instead of reading commits whose calls would be refused.
+	if ok, note := m.Status(ctx); ok || !strings.Contains(note, "reached its limit") || n.Load() != 2 {
+		t.Errorf("status over the limit: %v %q", ok, note)
+	}
 	d, _ := s.Day(day)
 	if d.Calls != 2 || d.PromptTokens != 2000 || d.ReplyTokens != 500 || !near(d.Dollars, 0.01724) || d.Models["claude-opus-5-5"] != 2 {
 		t.Errorf("day %+v", d)
