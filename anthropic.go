@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/abxengg/codist-model"
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -44,6 +45,14 @@ func (m *Model) apiError(err error) error {
 		case http.StatusNotFound:
 			return fmt.Errorf("anthropic has no model %s", m.Name)
 		case http.StatusTooManyRequests, 529:
+			if e.Response != nil { // a wait longer than a review can hold: paused until then, as for the other services
+				if d, ok := asked(e.Response.Header, []byte(e.RawJSON())); ok && d > maxWait {
+					m.pause(time.Now().Add(d), m.key.hide(limitWords("anthropic", []byte(e.RawJSON()))))
+					if perr := m.paused(); perr != nil {
+						return perr
+					}
+				}
+			}
 			return fmt.Errorf("anthropic is busy (%d), still after %d tries", e.StatusCode, m.Tries)
 		}
 		return fmt.Errorf("anthropic said %d: %s", e.StatusCode, strings.TrimSpace(e.RawJSON()))

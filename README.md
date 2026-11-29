@@ -6,12 +6,13 @@ Gemini, OpenRouter or any service that speaks OpenAI's protocol, with your own A
 **Local stays the default.** Codist reviews with a model on your own machine. Your code goes to a cloud service only
 after you turn cloud on for that repository, and one switch turns it off again.
 
-**Status: the library is built (step 1, and the cost and limit of step 3); Codist does not use it yet (step 2).** The work is in the
+**Status: the library is built (step 1, and the cost and limit of step 3); Codist uses it on a branch, in no release yet
+(step 2).** The work is in the
 [Codist Cloud milestone](https://github.com/abxengg/codist-cloud/milestone/1):
 
 1. Send an API key to cloud model services, with presets, Anthropic's own API, and the key kept out of every log.
-   **Built** ([#1](https://github.com/abxengg/codist-cloud/issues/1)): tested against fake servers; not yet run
-   against a real service.
+   **Built** ([#1](https://github.com/abxengg/codist-cloud/issues/1)): tested against fake servers, and run against
+   Gemini's free tier on 2026-11-29; the other services not yet.
 2. Choose a cloud model per repository, with consent, and the key in the system keychain.
 3. Show which model read each commit, what it cost, and a daily spending limit. **Cost and limit built** in this
    library; the screen is not.
@@ -34,8 +35,12 @@ after you turn cloud on for that repository, and one switch turns it off again.
   name `codist` (macOS: `security add-generic-password -s codist -a openai -w`; Linux: `secret-tool store
   --label='Codist openai key' service codist account openai`). However it is printed it shows as `[key hidden]`,
   and it is taken out of any error text a service sends back.
-- **Busy services:** on 429, 529 or 5xx a call waits as the service's `Retry-After` says (else 2, 4, 8 seconds) and
-  tries again, 4 times in all. A wait longer than 2 minutes is not taken: the call fails with the service's words.
+- **Busy services:** on 429, 529 or 5xx a call waits as the service asks, in `Retry-After` or, as Gemini does, in
+  the `retryDelay` of its error body (else 2, 4, 8 seconds), and tries again, 4 times in all.
+- **A service out of its limit:** one that asks for a wait longer than 2 minutes, as Gemini's free tier does once its
+  20 requests of the day for a model are used, pauses the model until then. Calls fail at once with `ErrPaused`, in
+  the service's words and with the time calls start again; nothing is sent, and `Status` says the same, so Codist
+  waits instead of failing every file in turn.
 - **JSON answers** follow Codist's schema: OpenAI's `json_schema` response format (plain JSON for a service that
   refuses it), and Anthropic's structured outputs, with limits it cannot enforce moved into field descriptions.
 - **Claude:** effort `high` unless `CODIST_CLOUD_EFFORT` says otherwise; no temperature; thinking left to the model;

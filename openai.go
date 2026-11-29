@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/abxengg/codist-model"
 )
@@ -17,7 +19,8 @@ import (
 // at once instead of being refused each time.
 var noSchema sync.Map
 
-// send makes one request to the service, with the key, and tries again while the service is busy.
+// send makes one request to the service, with the key, and tries again while the service is busy. A service that asks
+// for a longer wait than maxWait pauses the model until then, and send returns ErrPaused.
 func (m *Model) send(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
 	for n := 1; ; n++ {
 		req, err := http.NewRequestWithContext(ctx, method, m.Service.URL+path, bytes.NewReader(body))
@@ -36,11 +39,17 @@ func (m *Model) send(ctx context.Context, method, path string, body []byte) (int
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		resp.Body.Close()
-		if !busy(resp.StatusCode) || n >= m.Tries {
+		if !busy(resp.StatusCode) {
 			return resp.StatusCode, raw, nil
 		}
-		d, ok := wait(resp.Header, n)
-		if !ok {
+		d, ok := wait(resp.Header, raw, n)
+		if !ok { // out of its limit for longer than a review can wait, as when a free tier's day is used up
+			m.pause(time.Now().Add(d), m.key.hide(limitWords(m.Service.Name, raw)))
+			if err := m.paused(); err != nil {
+				return 0, nil, err
+			}
+		}
+		if !ok || n >= m.Tries {
 			return resp.StatusCode, raw, nil
 		}
 		logger().Info("cloud service busy; waiting", "service", m.Service.Name, "status", resp.StatusCode, "wait", d, "try", n+1)
@@ -52,14 +61,9 @@ func (m *Model) send(ctx context.Context, method, path string, body []byte) (int
 
 // refused is the error for a reply that is not a 200, in the service's own words, with the key taken out.
 func (m *Model) refused(code int, raw []byte) error {
-	var e struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
 	msg := strings.TrimSpace(string(raw))
-	if json.Unmarshal(raw, &e) == nil && e.Error.Message != "" {
-		msg = e.Error.Message
+	if e := serviceError(raw); e.Message != "" {
+		msg = strings.TrimSpace(e.Message)
 	} else if len(msg) > 300 {
 		msg = msg[:300]
 	}
@@ -75,6 +79,9 @@ func (m *Model) refused(code int, raw []byte) error {
 // statusOpenAI asks the service for its models: it answers only with a key it takes.
 func (m *Model) statusOpenAI(ctx context.Context) (bool, string) {
 	code, raw, err := m.send(ctx, http.MethodGet, "/models", nil)
+	if errors.Is(err, ErrPaused) {
+		return false, err.Error()
+	}
 	if err != nil {
 		return false, "could not reach " + m.Service.Name + ": " + m.key.hide(err.Error())
 	}

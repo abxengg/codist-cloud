@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -197,6 +198,101 @@ func TestOpenAIWaitsWhenBusy(t *testing.T) {
 	}
 }
 
+// geminiDayUsedUp is what Gemini answered on 2026-11-29 once a free key's 20 requests of the day were used.
+const geminiDayUsedUp = `[{
+  "error": {
+    "code": 429,
+    "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\nPlease retry in 13h55m12.767876793s.",
+    "status": "RESOURCE_EXHAUSTED",
+    "details": [
+      {"@type": "type.googleapis.com/google.rpc.Help", "links": [{"description": "Learn more about Gemini API quotas", "url": "https://aistudio.google.com/docs/rate-limits"}]},
+      {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"description": "Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.", "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests", "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaDimensions": {"model": "gemini-3-flash", "location": "global"}, "quotaValue": "20"}]},
+      {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "50112s"}
+    ]
+  }
+}]`
+
+// Gemini says how long to wait in the body, with no Retry-After. Once the day is used up it asks for hours: the model
+// is paused until then, so the call fails at once in Google's words and nothing more is sent, Status included. On
+// 2026-11-29 the old code tried each of 98 files 4 times and failed them all, while Status still said ready.
+func TestGeminiDayUsedUpPauses(t *testing.T) {
+	var chats, lists atomic.Int32
+	m := fake(t, "gemini-3-flash-preview", ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			lists.Add(1)
+			io.WriteString(w, `{"data":[{"id":"models/gemini-3-flash-preview"}]}`)
+			return
+		}
+		chats.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, geminiDayUsedUp)
+	})
+	start := time.Now()
+	_, _, err := m.Chat(context.Background(), "s", "u", nil)
+	if !errors.Is(err, ErrPaused) || chats.Load() != 1 || time.Since(start) > time.Second {
+		t.Fatalf("calls %d in %s, err %v", chats.Load(), time.Since(start), err)
+	}
+	for _, want := range []string{"test: Generate content requests per day limit exceeded on Free Tier (20 for gemini-3-flash)", "calls start again at "} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	m.hold.mu.Lock()
+	until := m.hold.until
+	m.hold.mu.Unlock()
+	if d := time.Until(until); d < 50100*time.Second || d > 50112*time.Second {
+		t.Errorf("paused for %s, Gemini asked for 50112s", d)
+	}
+	if _, _, err := m.Chat(context.Background(), "s", "u", nil); !errors.Is(err, ErrPaused) || chats.Load() != 1 {
+		t.Errorf("second call: %d sent, err %v", chats.Load(), err)
+	}
+	if ok, s := m.Status(context.Background()); ok || !strings.Contains(s, "per day limit") || lists.Load() != 0 {
+		t.Errorf("status %v %q, models asked %d times", ok, s, lists.Load())
+	}
+	// The time comes: Status asks the service again, and calls go out.
+	m.hold.mu.Lock()
+	m.hold.until = time.Now().Add(-time.Second)
+	m.hold.mu.Unlock()
+	if ok, s := m.Status(context.Background()); !ok || lists.Load() != 1 {
+		t.Errorf("after the pause: %v %q", ok, s)
+	}
+	if _, _, err := m.Chat(context.Background(), "s", "u", nil); !errors.Is(err, ErrPaused) || chats.Load() != 2 {
+		t.Errorf("after the pause: %d sent, err %v", chats.Load(), err)
+	}
+}
+
+// A per-minute limit asks for seconds in the body: Codist waits that long, not its own 2 seconds, and tries again.
+func TestGeminiMinuteLimitWaitsAsAsked(t *testing.T) {
+	var n atomic.Int32
+	m := fake(t, "gemini-3-flash-preview", ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `[{"error":{"code":429,"message":"Quota exceeded for metric: generate_content_free_tier_requests, limit: 5","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.3s"}]}}]`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	})
+	start := time.Now()
+	if _, _, err := m.Chat(context.Background(), "s", "u", nil); err != nil || n.Load() != 2 {
+		t.Fatalf("calls %d err %v", n.Load(), err)
+	}
+	if took := time.Since(start); took < 300*time.Millisecond || took >= 2*time.Second {
+		t.Errorf("took %s; Gemini asked for 0.3s", took)
+	}
+}
+
+// Gemini sends its errors in a list; their message is read, not cut at 300 characters.
+func TestGeminiErrorListRead(t *testing.T) {
+	m := fake(t, "gemini-3-flash-preview", ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]`)
+	})
+	_, _, err := m.Chat(context.Background(), "s", "u", nil)
+	if err == nil || err.Error() != "test said 400: API key not valid. Please pass a valid API key." {
+		t.Errorf("err %v", err)
+	}
+}
+
 func TestOpenAIPlainJSONWhenSchemaRefused(t *testing.T) {
 	var formats []string
 	m := fake(t, "llama-test", ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
@@ -370,6 +466,29 @@ func TestAnthropicWaitsWhenBusy(t *testing.T) {
 	}
 }
 
+// A rate limit that asks for an hour pauses a Claude model as it does the others.
+func TestAnthropicLongWaitPauses(t *testing.T) {
+	var n atomic.Int32
+	m := fake(t, "claude-opus-5-5", ProtocolAnthropic, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization's rate limit."}}`)
+	})
+	m.Tries = 1
+	_, _, err := m.Chat(context.Background(), "s", "u", nil)
+	if !errors.Is(err, ErrPaused) || !strings.Contains(err.Error(), "anthropic: This request would exceed your organization's rate limit") {
+		t.Fatalf("err %v", err)
+	}
+	sent := n.Load()
+	if _, _, err := m.Chat(context.Background(), "s", "u", nil); !errors.Is(err, ErrPaused) || n.Load() != sent {
+		t.Errorf("second call: %d sent, err %v", n.Load()-sent, err)
+	}
+	if ok, _ := m.Status(context.Background()); ok || n.Load() != sent {
+		t.Errorf("status %v, %d sent", ok, n.Load()-sent)
+	}
+}
+
 func TestAnthropicRefusalAndCutOff(t *testing.T) {
 	stop := "refusal"
 	m := fake(t, "claude-opus-5-5", ProtocolAnthropic, func(w http.ResponseWriter, r *http.Request) {
@@ -408,16 +527,39 @@ func TestAnthropicStatus(t *testing.T) {
 
 func TestWait(t *testing.T) {
 	h := http.Header{}
-	if d, ok := wait(h, 1); d != 2*time.Second || !ok {
+	if d, ok := wait(h, nil, 1); d != 2*time.Second || !ok {
 		t.Errorf("no header: %s", d)
 	}
 	h.Set("Retry-After", "7")
-	if d, ok := wait(h, 1); d != 7*time.Second || !ok {
+	if d, ok := wait(h, nil, 1); d != 7*time.Second || !ok {
 		t.Errorf("seconds: %s", d)
 	}
 	h.Set("Retry-After", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
-	if _, ok := wait(h, 1); ok {
+	if _, ok := wait(h, nil, 1); ok {
 		t.Error("an hour's wait was taken")
+	}
+	body := []byte(`[{"error":{"message":"m","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"37s"}]}}]`)
+	if d, ok := wait(http.Header{}, body, 1); d != 37*time.Second || !ok {
+		t.Errorf("Google's retryDelay: %s %v", d, ok)
+	}
+	if _, ok := wait(http.Header{}, []byte(geminiDayUsedUp), 1); ok {
+		t.Error("a day's wait was taken")
+	}
+	if d, ok := wait(http.Header{}, []byte(`{"error":{"message":"bad","details":"some text"}}`), 2); d != 4*time.Second || !ok {
+		t.Errorf("details that are not Google's: %s", d)
+	}
+	if e := serviceError([]byte(`{"error":{"message":"bad","details":"some text"}}`)); e.Message != "bad" {
+		t.Errorf("message hidden by details: %+v", e)
+	}
+}
+
+func TestClock(t *testing.T) {
+	now := time.Date(2026, 11, 29, 23, 33, 0, 0, time.Local)
+	if s := clock(now.Add(20*time.Minute), now); s != "23:53" {
+		t.Errorf("today: %s", s)
+	}
+	if s := clock(now.Add(13*time.Hour+55*time.Minute), now); s != "13:28 on 30 Nov" {
+		t.Errorf("tomorrow: %s", s)
 	}
 }
 

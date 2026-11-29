@@ -3,10 +3,10 @@ package cloud
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +32,7 @@ type Model struct {
 	price  Price
 	priced bool
 	spend  *Spend
+	hold   *hold // the service asked for no calls for a while (pause.go)
 }
 
 // call is what one call to a service gave: the reply, its tokens as Codist counts them and as they are billed, and
@@ -68,7 +69,7 @@ func New(s Service, name string) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Model{Service: s, Name: name, Effort: effort, Tries: 4, key: &k, from: from,
+	m := &Model{Service: s, Name: name, Effort: effort, Tries: 4, key: &k, from: from, hold: &hold{},
 		http: &http.Client{Timeout: 10 * time.Minute}, price: price, priced: priced}
 	logger().Info("cloud model", "service", s.Name, "model", name, "key_from", from)
 	return m, nil
@@ -100,9 +101,12 @@ func (m *Model) cost(served string, t Tokens) (float64, bool) {
 func (m *Model) KeyFrom() string { return m.from }
 
 // Status says whether the service takes the key and has the model, in words a person can act on. Once the day's
-// spending reaches the limit it says that instead, so Codist waits for midnight rather than reading commits whose
-// calls would be refused.
+// spending reaches the limit, or while the service has asked for no calls (its free tier's day is used up), it says
+// that instead, so Codist waits rather than reading commits whose calls would be refused.
 func (m *Model) Status(ctx context.Context) (bool, string) {
+	if err := m.paused(); err != nil {
+		return false, err.Error()
+	}
 	if m.spend != nil {
 		if err := m.spend.check(); err != nil {
 			return false, err.Error()
@@ -117,8 +121,12 @@ func (m *Model) Status(ctx context.Context) (bool, string) {
 }
 
 // Chat sends a system and user message and returns the reply, which is JSON text: following schema when one is
-// given. It waits and tries again when the service is busy.
+// given. It waits and tries again when the service is busy, and sends nothing while the service has asked for no
+// calls (ErrPaused).
 func (m *Model) Chat(ctx context.Context, system, user string, schema any) (string, model.Usage, error) {
+	if err := m.paused(); err != nil {
+		return "", model.Usage{}, err
+	}
 	if m.spend != nil {
 		if err := m.spend.check(); err != nil {
 			return "", model.Usage{}, err
@@ -145,7 +153,9 @@ func (m *Model) Chat(ctx context.Context, system, user string, schema any) (stri
 		}
 	}
 	if err != nil {
-		err = fmt.Errorf("%s", m.key.hide(err.Error()))
+		if !errors.Is(err, ErrPaused) { // a pause's words were cleaned when it began
+			err = fmt.Errorf("%s", m.key.hide(err.Error()))
+		}
 		logger().Warn("cloud call failed", "service", m.Service.Name, "model", m.Name, "took", c.usage.Took.Round(time.Millisecond), "err", err)
 		return "", c.usage, err
 	}
@@ -177,20 +187,16 @@ func busy(code int) bool {
 		code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout || code == 529 // Anthropic: overloaded
 }
 
-// maxWait is the longest one wait may be. A service that asks for longer is out of its limit for the day or the
-// minute, and the call fails with its words rather than holding the review lane.
+// maxWait is the longest one wait may be. A service that asks for longer is out of its limit for the day: the model
+// is paused until then (ErrPaused) rather than holding the review lane or failing every file in turn.
 var maxWait = 2 * time.Minute
 
-// wait is how long to wait before try n (1 for the second send): what the service asked for in Retry-After
-// (seconds, or a date), else 2, 4, 8 seconds.
-func wait(h http.Header, n int) (time.Duration, bool) {
+// wait is how long to wait before try n (1 for the second send): what the service asked for (asked), else 2, 4, 8
+// seconds. ok is false when that is longer than maxWait.
+func wait(h http.Header, raw []byte, n int) (time.Duration, bool) {
 	d := time.Duration(1<<n) * time.Second
-	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
-		if s, err := strconv.ParseFloat(v, 64); err == nil {
-			d = time.Duration(s * float64(time.Second))
-		} else if t, err := http.ParseTime(v); err == nil {
-			d = time.Until(t)
-		}
+	if a, ok := asked(h, raw); ok {
+		d = a
 	}
 	if d < 0 {
 		d = 0
