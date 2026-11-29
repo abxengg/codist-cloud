@@ -281,6 +281,34 @@ func TestGeminiMinuteLimitWaitsAsAsked(t *testing.T) {
 	}
 }
 
+// Gemini counts its thinking only in total_tokens and bills it as output: the reply is priced with it. A service whose
+// total is prompt plus completion, as OpenAI's, is priced as before.
+func TestGeminiThinkingPriced(t *testing.T) {
+	usage := `{"completion_tokens":5,"prompt_tokens":48,"total_tokens":572}`
+	m := fake(t, "gemini-3-flash-preview", ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"choices":[{"message":{"content":"{}"}}],"usage":`+usage+`}`)
+	})
+	t.Setenv("CODIST_CLOUD_PRICE", "0.5,3")
+	m.price, m.priced, _ = priceFor(m.Name)
+	spend := &Spend{Dir: t.TempDir(), Limit: 5}
+	if err := m.Limit(spend); err != nil {
+		t.Fatal(err)
+	}
+	_, u, err := m.Chat(context.Background(), "s", "u", nil)
+	if err != nil || u.PromptTokens != 48 || u.ReplyTokens != 524 {
+		t.Fatalf("usage %+v err %v", u, err)
+	}
+	usage = `{"completion_tokens":40,"prompt_tokens":1200,"total_tokens":1240}`
+	if _, u, err := m.Chat(context.Background(), "s", "u", nil); err != nil || u.ReplyTokens != 40 {
+		t.Fatalf("usage %+v err %v", u, err)
+	}
+	d, _ := spend.Day(time.Now())
+	want := (48*0.5 + 524*3 + 1200*0.5 + 40*3) / 1e6
+	if d.Calls != 2 || d.ReplyTokens != 564 || d.Dollars < want-1e-12 || d.Dollars > want+1e-12 {
+		t.Errorf("spent %+v, want $%.6f", d, want)
+	}
+}
+
 // Gemini sends its errors in a list; their message is read, not cut at 300 characters.
 func TestGeminiErrorListRead(t *testing.T) {
 	m := fake(t, "gemini-3-flash-preview", ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {

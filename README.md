@@ -49,7 +49,9 @@ after you turn cloud on for that repository, and one switch turns it off again.
 - **Claude replies are streamed,** so a model thinking hard about a large file is not cut off by the SDK's 10-minute
   limit for a call that is not streamed. **The system prompt is cached:** it is the same for every file Codist
   reviews, and read back within 5 minutes it costs a twentieth of its price on `claude-opus-5-5`.
-- **Usage:** prompt and reply tokens from each reply.
+- **Usage:** prompt and reply tokens from each reply. The reply counts everything the model wrote, thinking included,
+  since that is what is billed as output: Gemini leaves its thinking out of `completion_tokens` and puts it only in
+  `total_tokens`, so its reply is the total less the prompt.
 
 ## Cost and the daily limit
 

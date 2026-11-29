@@ -148,14 +148,19 @@ func (m *Model) chatOpenAI(ctx context.Context, system, user string, schema any)
 		Usage struct {
 			Prompt     int `json:"prompt_tokens"`
 			Completion int `json:"completion_tokens"`
+			Total      int `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &reply); err != nil {
 		return call{}, fmt.Errorf("%s reply unreadable: %w", m.Service.Name, err)
 	}
 	// Every prompt token is priced as new: services report cached ones in different ways, and this can only overstate.
-	c := call{served: m.Name, tokens: Tokens{In: int64(reply.Usage.Prompt), Out: int64(reply.Usage.Completion)},
-		usage: model.Usage{PromptTokens: reply.Usage.Prompt, ReplyTokens: reply.Usage.Completion}}
+	// The reply is all the tokens the model wrote, thinking included, as Anthropic and OpenAI count it: Gemini leaves its
+	// thinking out of completion_tokens and counts it only in total_tokens, but bills it as output (on 2026-11-29 a
+	// short question was 5 completion tokens of a total 524 written).
+	out := max(reply.Usage.Completion, reply.Usage.Total-reply.Usage.Prompt)
+	c := call{served: m.Name, tokens: Tokens{In: int64(reply.Usage.Prompt), Out: int64(out)},
+		usage: model.Usage{PromptTokens: reply.Usage.Prompt, ReplyTokens: out}}
 	if len(reply.Choices) == 0 {
 		return c, fmt.Errorf("%s sent no reply", m.Service.Name)
 	}
